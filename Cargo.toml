@@ -1,0 +1,21 @@
+[package]
+name = "robrun-spoofer"
+version = "1.0.0"
+edition = "2024"
+description = "ROB RUN (Easy Anti-Cheat EOS) HWID fingerprint spoofer - GUI"
+authors = ["aliorg11"]
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
+rand = "0.10.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+winreg = "0.56.0"
+wmi = { version = "0.18.4", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

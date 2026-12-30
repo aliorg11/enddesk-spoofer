@@ -1,0 +1,4 @@
+/target
+/dist
+hwid_backup.json
+*.zip
