@@ -1,11 +1,13 @@
-// app.rs -- egui GUI for the ROB RUN spoofer.
+// app.rs -- egui GUI for EndDesk Spoofer.
 // All heavy work (WMI, registry writes, adapter restarts) runs on a worker thread
 // so the window stays responsive; the worker streams log lines back over a channel.
+// UI strings are obfuscated too so a static pass over the binary reveals no labels.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use eframe::egui::{self, Color32, RichText};
+use obfstr::obfstring;
 
 use crate::core::{self, Snapshot};
 
@@ -77,9 +79,9 @@ impl SpooferApp {
         self.busy = true;
         self.status_ok = true;
         self.status = match job {
-            Job::Scan => "scanning...".to_string(),
-            Job::Spoof => "spoofing...".to_string(),
-            Job::Restore => "restoring...".to_string(),
+            Job::Scan => obfstring!("scanning..."),
+            Job::Spoof => obfstring!("spoofing..."),
+            Job::Restore => obfstring!("restoring..."),
         };
         let (tx, rx) = mpsc::channel::<Msg>();
         self.rx = Some(rx);
@@ -88,27 +90,27 @@ impl SpooferApp {
         thread::spawn(move || {
             let emit = Emit { tx, ctx };
             let logf = |s: String| emit.log(s);
-            let result: Result<&str, String> = match job {
+            let result: Result<String, String> = match job {
                 Job::Scan => {
                     let snap = core::scan(&logf);
                     emit.state(snap);
-                    Ok("scan complete")
+                    Ok(obfstring!("scan complete"))
                 }
                 Job::Spoof => {
                     let r = core::spoof(&logf, rename_pc);
                     let snap = core::scan(&logf);
                     emit.state(snap);
-                    r.map(|_| "spoof applied -- reboot now")
+                    r.map(|_| obfstring!("spoof applied -- reboot now"))
                 }
                 Job::Restore => {
                     let r = core::restore(&logf);
                     let snap = core::scan(&logf);
                     emit.state(snap);
-                    r.map(|_| "restore complete -- reboot to apply")
+                    r.map(|_| obfstring!("restore complete -- reboot to apply"))
                 }
             };
             match result {
-                Ok(s) => emit.done(true, s.to_string()),
+                Ok(s) => emit.done(true, s),
                 Err(e) => emit.done(false, e),
             }
         });
@@ -152,16 +154,18 @@ impl eframe::App for SpooferApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("ROB RUN SPOOFER");
-                ui.label(RichText::new("v1.0  |  EAC (EOS) hardware fingerprint spoofer").weak());
+                ui.heading(RichText::new(obfstring!("EndDesk Spoofer")).strong());
+                ui.label(
+                    RichText::new(obfstring!("v1.1  |  hardware fingerprint spoofer")).weak(),
+                );
             });
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if self.admin {
-                    ui.colored_label(Color32::from_rgb(80, 200, 120), "ADMIN");
+                    ui.colored_label(Color32::from_rgb(80, 200, 120), obfstring!("ADMIN"));
                 } else {
-                    ui.colored_label(Color32::from_rgb(235, 95, 95), "NOT ADMIN");
+                    ui.colored_label(Color32::from_rgb(235, 95, 95), obfstring!("NOT ADMIN"));
                 }
                 ui.separator();
                 let pc = self
@@ -169,12 +173,12 @@ impl eframe::App for SpooferApp {
                     .as_ref()
                     .map(|s| s.computer_name.as_str())
                     .unwrap_or("");
-                ui.label(format!("Computer: {}", pc));
+                ui.label(format!("{} {}", obfstring!("Computer:"), pc));
                 ui.separator();
                 if self.backup_present {
-                    ui.label("Backup: present");
+                    ui.label(obfstring!("Backup: present"));
                 } else {
-                    ui.label("Backup: none (auto-created on first spoof)");
+                    ui.label(obfstring!("Backup: none (auto-created on first spoof)"));
                 }
             });
 
@@ -182,7 +186,9 @@ impl eframe::App for SpooferApp {
                 ui.add_space(4.0);
                 ui.colored_label(
                     Color32::from_rgb(235, 95, 95),
-                    "Not elevated. Relaunch and accept the UAC prompt to enable spoofing.",
+                    obfstring!(
+                        "Not elevated. Relaunch and accept the UAC prompt to enable spoofing."
+                    ),
                 );
             }
 
@@ -192,25 +198,28 @@ impl eframe::App for SpooferApp {
                 if ui
                     .add_enabled(
                         can_act,
-                        egui::Button::new(RichText::new("SPOOF EVERYTHING").strong()),
+                        egui::Button::new(RichText::new(obfstring!("SPOOF EVERYTHING")).strong()),
                     )
                     .clicked()
                 {
                     self.start_job(ctx.clone(), Job::Spoof);
                 }
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("Refresh"))
+                    .add_enabled(!self.busy, egui::Button::new(obfstring!("Refresh")))
                     .clicked()
                 {
                     self.start_job(ctx.clone(), Job::Scan);
                 }
                 if ui
-                    .add_enabled(can_act && self.backup_present, egui::Button::new("Restore backup"))
+                    .add_enabled(
+                        can_act && self.backup_present,
+                        egui::Button::new(obfstring!("Restore backup")),
+                    )
                     .clicked()
                 {
                     self.start_job(ctx.clone(), Job::Restore);
                 }
-                ui.checkbox(&mut self.rename_pc, "rename PC (ROB-xxxx)");
+                ui.checkbox(&mut self.rename_pc, obfstring!("rename PC (DESK-xxxx)"));
                 if self.busy {
                     ui.spinner();
                 }
@@ -229,46 +238,46 @@ impl eframe::App for SpooferApp {
             ui.add_space(6.0);
 
             if let Some(s) = &self.state {
-                ui.strong("System identifiers");
+                ui.strong(RichText::new(obfstring!("System identifiers")));
                 ui.add_space(2.0);
                 egui::Grid::new("ids_grid")
                     .num_columns(2)
                     .spacing([18.0, 4.0])
                     .show(ui, |ui| {
-                        ui.label("MachineGuid");
+                        ui.label(obfstring!("MachineGuid"));
                         ui.monospace(&s.machine_guid);
                         ui.end_row();
-                        ui.label("ProductId");
+                        ui.label(obfstring!("ProductId"));
                         ui.monospace(&s.product_id);
                         ui.end_row();
-                        ui.label("InstallDate");
+                        ui.label(obfstring!("InstallDate"));
                         ui.monospace(format!("{}", s.install_date));
                         ui.end_row();
-                        ui.label("RegisteredOwner");
+                        ui.label(obfstring!("RegisteredOwner"));
                         ui.monospace(&s.registered_owner);
                         ui.end_row();
-                        ui.label("RegisteredOrganization");
+                        ui.label(obfstring!("RegisteredOrganization"));
                         ui.monospace(&s.registered_organization);
                         ui.end_row();
                     });
 
                 ui.add_space(10.0);
-                ui.strong("Network adapters");
+                ui.strong(RichText::new(obfstring!("Network adapters")));
                 ui.add_space(2.0);
                 egui::Grid::new("adapters_grid")
                     .num_columns(3)
                     .striped(true)
                     .spacing([18.0, 4.0])
                     .show(ui, |ui| {
-                        ui.strong("Adapter");
-                        ui.strong("Description");
-                        ui.strong("MAC");
+                        ui.strong(RichText::new(obfstring!("Adapter")));
+                        ui.strong(RichText::new(obfstring!("Description")));
+                        ui.strong(RichText::new(obfstring!("MAC")));
                         ui.end_row();
                         for a in &s.adapters {
                             ui.label(&a.name);
                             ui.label(&a.interface_description);
                             if a.mac_address.is_empty() {
-                                ui.weak("n/a");
+                                ui.weak(RichText::new(obfstring!("n/a")));
                             } else {
                                 ui.monospace(&a.mac_address);
                             }
@@ -276,14 +285,14 @@ impl eframe::App for SpooferApp {
                         }
                     });
             } else {
-                ui.weak("scanning...");
+                ui.weak(RichText::new(obfstring!("scanning...")));
             }
 
             ui.add_space(10.0);
             ui.separator();
             ui.horizontal(|ui| {
-                ui.strong("Log");
-                if !self.log.is_empty() && ui.button("clear").clicked() {
+                ui.strong(RichText::new(obfstring!("Log")));
+                if !self.log.is_empty() && ui.button(obfstring!("clear")).clicked() {
                     self.log.clear();
                 }
             });
@@ -298,10 +307,9 @@ impl eframe::App for SpooferApp {
                 });
 
             ui.add_space(4.0);
-            ui.weak(
-                "User-mode surface: physical adapter MACs + registry identifiers. Firmware IDs \
-                 (SMBIOS UUID/serials, disk serial, CPUID, GPU) need a kernel driver and are not covered.",
-            );
+            ui.weak(RichText::new(obfstring!(
+                "User-mode surface: physical adapter MACs + registry identifiers. Firmware IDs (SMBIOS UUID/serials, disk serial, CPUID, GPU) need a kernel driver and are not covered."
+            )));
         });
     }
 }

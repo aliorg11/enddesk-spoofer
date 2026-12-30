@@ -1,15 +1,19 @@
-// main.rs -- entry point for the ROB RUN spoofer.
-// Windows 10/11 x64, admin required. Release builds are GUI-subsystem (no console).
+// main.rs -- entry point for EndDesk Spoofer.
+// Windows 10/11 x64, admin required. Release builds are GUI-subsystem (no console)
+// and arm the anti-analysis guard before anything else runs.
 // CLI modes (debug builds / terminal): --scan, --spoof [--rename], --restore.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod core;
+mod guard;
 
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
+
+use obfstr::obfstr;
 
 fn to_wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
@@ -31,7 +35,7 @@ unsafe extern "system" {
 fn is_admin() -> bool {
     winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(
-            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            obfstr!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
             winreg::enums::KEY_SET_VALUE,
         )
         .is_ok()
@@ -42,7 +46,7 @@ fn relaunch_elevated() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let op = to_wide(OsStr::new("runas"));
+    let op = to_wide(OsStr::new(obfstr!("runas")));
     let file = to_wide(exe.as_os_str());
     let rc = unsafe {
         ShellExecuteW(
@@ -57,20 +61,24 @@ fn relaunch_elevated() -> bool {
     (rc as isize) > 32
 }
 
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a.as_str() == flag)
+}
+
 fn run_cli(args: &[String]) {
     let log = |s: String| println!("{}", s);
-    if args.iter().any(|a| a == "--scan") {
+    if has_flag(args, obfstr!("--scan")) {
         let snap = core::scan(&log);
-        match serde_json::to_string_pretty(&snap) {
+        match core::snapshot_to_json(&snap) {
             Ok(j) => println!("{}", j),
-            Err(e) => eprintln!("serialize: {}", e),
+            Err(e) => eprintln!("{}", e),
         }
-    } else if args.iter().any(|a| a == "--spoof") {
-        let rename = args.iter().any(|a| a == "--rename");
+    } else if has_flag(args, obfstr!("--spoof")) {
+        let rename = has_flag(args, obfstr!("--rename"));
         if let Err(e) = core::spoof(&log, rename) {
             eprintln!("ERROR: {}", e);
         }
-    } else if args.iter().any(|a| a == "--restore") {
+    } else if has_flag(args, obfstr!("--restore")) {
         if let Err(e) = core::restore(&log) {
             eprintln!("ERROR: {}", e);
         }
@@ -78,12 +86,14 @@ fn run_cli(args: &[String]) {
 }
 
 fn main() -> eframe::Result {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    guard::arm();
 
-    if args
-        .iter()
-        .any(|a| a == "--scan" || a == "--spoof" || a == "--restore")
-    {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let is_cli = args.iter().any(|a| {
+        let s = a.as_str();
+        s == obfstr!("--scan") || s == obfstr!("--spoof") || s == obfstr!("--restore")
+    });
+    if is_cli {
         run_cli(&args);
         return Ok(());
     }
@@ -101,7 +111,7 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "ROB RUN Spoofer",
+        obfstr!("EndDesk Spoofer"),
         options,
         Box::new(move |cc| Ok(Box::new(app::SpooferApp::new(cc, admin)))),
     )

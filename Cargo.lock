@@ -444,6 +444,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "enddesk-spoofer"
+version = "1.1.0"
+dependencies = [
+ "eframe",
+ "obfstr",
+ "rand",
+ "serde",
+ "serde_json",
+ "winreg",
+ "wmi",
+]
+
+[[package]]
 name = "epaint"
 version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1123,6 +1136,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "obfstr"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7cf5f1acbf6ef57cef9d127e72c4afd01d6b08692616fd09afad7f7807d6eb78"
+
+[[package]]
 name = "objc-sys"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1615,18 +1634,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.3",
-]
-
-[[package]]
-name = "robrun-spoofer"
-version = "1.0.0"
-dependencies = [
- "eframe",
- "rand",
- "serde",
- "serde_json",
- "winreg",
- "wmi",
 ]
 
 [[package]]
