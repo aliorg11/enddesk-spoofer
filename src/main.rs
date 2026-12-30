@@ -70,6 +70,21 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 
 fn run_cli(args: &[String]) {
     let log = |s: String| println!("{}", s);
+    if has_flag(args, obfstr!("--telegram")) {
+        let ok = core::open_telegram();
+        let state = if ok {
+            obfstr::obfstring!("opened")
+        } else {
+            obfstr::obfstring!("failed")
+        };
+        println!(
+            "{} {} ({})",
+            obfstr!("telegram:"),
+            core::telegram_handle(),
+            state
+        );
+        return;
+    }
     if has_flag(args, obfstr!("--scan")) {
         let snap = core::scan(&log);
         match core::snapshot_to_json(&snap) {
@@ -83,6 +98,7 @@ fn run_cli(args: &[String]) {
             volume: !has_flag(args, obfstr!("--no-volume")),
             registry_ids: !has_flag(args, obfstr!("--no-regids")),
             clean: !has_flag(args, obfstr!("--no-clean")),
+            open_tg: !has_flag(args, obfstr!("--no-telegram")),
         };
         if let Err(e) = core::spoof(&log, &opts) {
             eprintln!("ERROR: {}", e);
@@ -113,6 +129,7 @@ fn main() -> eframe::Result {
             || s == obfstr!("--restore")
             || s == obfstr!("--clean")
             || s == obfstr!("--report")
+            || s == obfstr!("--telegram")
     });
     if is_cli {
         run_cli(&args);

@@ -27,6 +27,11 @@ Rust + egui, single exe, admin required. Rebranded from the earlier `robrun-spoo
 | Trace cleaner | Kefir / ROB RUN / EAC / EOS / Steam / Epic / Unity dirs, Prefetch + Recent + BAM entries matching game tokens, Diagnosis cache, EAC EOS `Attestation` key, `tracking.log`, `ipconfig /flushdns` |
 | HTML report | `enddesk_report.html` next to the exe — baseline from `hwid_backup.json` vs current scan, per-field changed/same status and spoof score |
 
+**Telegram** — the operator channel `@EndDesk` is shown in the app header and footer
+(`Open Telegram` button opens `https://t.me/EndDesk` in the Telegram app / browser), and
+every spoof opens the same link automatically when it finishes (log line
+`Telegram opened: @EndDesk`; disable with `--no-telegram` in CLI mode).
+
 `SPOOF EVERYTHING` runs every layer above; each layer has its own checkbox (renaming PC stays opt-in).
 All new backup fields (`SQMClientMachineId`, `HwProfileGuid`, `SusClientId`, `Monitors`,
 `Volumes`) are persisted in `hwid_backup.json`; a legacy v1.1 backup is auto-extended with
@@ -90,6 +95,7 @@ enddesk-spoofer.exe --spoof [--rename] [--no-edid] [--no-volume] [--no-regids] [
 enddesk-spoofer.exe --restore                             # restore from backup
 enddesk-spoofer.exe --clean                               # trace cleaner only
 enddesk-spoofer.exe --report                              # write enddesk_report.html
+enddesk-spoofer.exe --telegram                            # open https://t.me/EndDesk
 ```
 
 Release builds are GUI-subsystem (`windows`), so CLI output needs a console-attached

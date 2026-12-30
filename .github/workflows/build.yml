@@ -44,7 +44,8 @@ jobs:
             "VolumeId64", "VolumeId.zip", "sysinternals", "Device Parameters",
             "Enum\DISPLAY", "EasyAntiCheat", "Attestation", "tracking.log",
             "flushdns", "enddesk_report", "kefir", "rob run", "robrun",
-            "Prefetch", "Diagnosis", "UserSettings", "CLEANED_DIR"
+            "Prefetch", "Diagnosis", "UserSettings", "CLEANED_DIR",
+            "t.me/", "@EndDesk", "Open Telegram", "telegram"
           )
           $bytes = [System.IO.File]::ReadAllBytes($exe)
           $text = [System.Text.Encoding]::Latin1.GetString($bytes)

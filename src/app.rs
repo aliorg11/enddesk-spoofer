@@ -104,6 +104,7 @@ impl SpooferApp {
             volume: self.opt_volume,
             registry_ids: self.opt_regids,
             clean: self.opt_clean,
+            open_tg: true,
         };
 
         thread::spawn(move || {
@@ -184,8 +185,13 @@ impl eframe::App for SpooferApp {
             ui.horizontal(|ui| {
                 ui.heading(RichText::new(obfstring!("EndDesk Spoofer")).strong());
                 ui.label(
-                    RichText::new(obfstring!("v1.2  |  hardware fingerprint spoofer")).weak(),
+                    RichText::new(obfstring!("v1.2.1  |  hardware fingerprint spoofer")).weak(),
                 );
+                ui.separator();
+                ui.label(RichText::new(core::telegram_handle()).monospace());
+                if ui.button(obfstring!("Open Telegram")).clicked() {
+                    core::open_telegram();
+                }
             });
 
             ui.add_space(4.0);
@@ -410,6 +416,15 @@ impl eframe::App for SpooferApp {
             ui.weak(RichText::new(obfstring!(
                 "User-mode surface: MACs, EDID, volume serials, MachineGuid/ProductId/InstallDate/Owner, SQM/HwProfile/WU IDs, ComputerName, trace cleanup. Firmware IDs (SMBIOS UUID/serials, disk serial, CPUID, GPU, TPM) need a kernel driver and are not covered."
             )));
+            ui.horizontal(|ui| {
+                ui.weak(RichText::new(obfstring!("Telegram:")));
+                if ui
+                    .link(RichText::new(core::telegram_handle()).monospace())
+                    .clicked()
+                {
+                    core::open_telegram();
+                }
+            });
         });
     }
 }

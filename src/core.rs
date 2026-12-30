@@ -131,6 +131,7 @@ pub struct Options {
     pub volume: bool,
     pub registry_ids: bool,
     pub clean: bool,
+    pub open_tg: bool,
 }
 
 impl Default for Options {
@@ -141,8 +142,56 @@ impl Default for Options {
             volume: true,
             registry_ids: true,
             clean: true,
+            open_tg: true,
         }
     }
+}
+
+// ------------------------------- telegram link -------------------------------
+// Operator's channel handle; shown in the GUI and opened after every spoof.
+
+pub fn telegram_handle() -> String {
+    obfstring!("@EndDesk")
+}
+
+pub fn telegram_url() -> String {
+    obfstring!("https://t.me/EndDesk")
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut std::ffi::c_void,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> *mut std::ffi::c_void;
+}
+
+/// Opens the Telegram link in the default handler (Telegram app or browser).
+/// Best effort -- returns false when the shell refuses to launch.
+pub fn open_telegram() -> bool {
+    let op: Vec<u16> = obfstring!("open")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let url: Vec<u16> = telegram_url()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            url.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    (rc as isize) > 32
 }
 
 #[derive(Debug, Default)]
@@ -1399,6 +1448,21 @@ pub fn spoof(log: &dyn Fn(String), opts: &Options) -> Result<(), String> {
     log(obfstring!(
         "Spoof applied. REBOOT NOW -- EAC reads these at boot."
     ));
+    if opts.open_tg {
+        if open_telegram() {
+            log(format!(
+                "{} {}",
+                obfstring!("Telegram opened:"),
+                telegram_handle()
+            ));
+        } else {
+            log(format!(
+                "{} {}",
+                obfstring!("Telegram could not be opened, join manually:"),
+                telegram_url()
+            ));
+        }
+    }
     Ok(())
 }
 

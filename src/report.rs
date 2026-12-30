@@ -194,7 +194,11 @@ pub fn export_report(log: &dyn Fn(String)) -> Result<PathBuf, String> {
     html.push_str(&obfstring!("Status"));
     html.push_str("</th></tr>");
     html.push_str(&rows);
-    html.push_str("</table></body></html>");
+    html.push_str("</table><div class=\"sub\" style=\"margin-top:14px\">");
+    html.push_str(&obfstring!("Telegram:"));
+    html.push(' ');
+    html.push_str(&crate::core::telegram_handle());
+    html.push_str("</div></body></html>");
 
     let path = core::app_dir().join(obfstring!("enddesk_report.html"));
     fs::write(&path, html)
