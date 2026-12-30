@@ -39,7 +39,12 @@ jobs:
             "RegisteredOrganization", "ProductId", "InstallDate", "hwid_backup",
             "robrun-unban", "admin=disabled", "interface set interface", "x64dbg",
             "NtQueryInformationProcess", "NetConnectionID", "InterfaceDescription",
-            "SOFTWARE\Microsoft"
+            "SOFTWARE\Microsoft", "SQMClient", "HwProfileGuid", "SusClientId",
+            "EDID_OVERRIDE", "IDConfigDB", "WindowsUpdate", "Hardware Profiles",
+            "VolumeId64", "VolumeId.zip", "sysinternals", "Device Parameters",
+            "Enum\DISPLAY", "EasyAntiCheat", "Attestation", "tracking.log",
+            "flushdns", "enddesk_report", "kefir", "rob run", "robrun",
+            "Prefetch", "Diagnosis", "UserSettings", "CLEANED_DIR"
           )
           $bytes = [System.IO.File]::ReadAllBytes($exe)
           $text = [System.Text.Encoding]::Latin1.GetString($bytes)

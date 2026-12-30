@@ -14,14 +14,36 @@ Rust + egui, single exe, admin required. Rebranded from the earlier `robrun-spoo
 | RegisteredOwner / Organization | `...\CurrentVersion\RegisteredOwner` / `RegisteredOrganization` |
 | ComputerName (opt-in) | `SetComputerNameExW`, applies on reboot |
 
+#### v1.2 additions (ported from Melfuzz Spoofer user-mode layer)
+
+| Layer | Mechanism |
+| --- | --- |
+| Monitor EDID serial | random u32 into EDID bytes 12..16 (LE) + base-block checksum at byte 127; written to both `EDID` and `EDID_OVERRIDE` under `Enum\DISPLAY\<hw>\<inst>\Device Parameters` (applies on reboot) |
+| Volume serial | `VolumeId64.exe -nobanner <drive> XXXX-XXXX` per fixed NTFS drive (Sysinternals, auto-downloaded via `curl.exe` + `tar.exe` if missing) (applies on reboot) |
+| SQMClient MachineId | `HKLM\SOFTWARE\Microsoft\SQMClient\MachineId` braced GUID |
+| HwProfileGuid | `HKLM\SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\0001\HwProfileGuid` braced GUID |
+| SusClientId | `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\SusClientId` plain uppercase GUID (`SusClientIdValidation` left untouched) |
+| Connectivity gate | after MAC layer: TCP probe to 1.1.1.1:53 / 8.8.8.8:53 / 1.1.1.1:443; on failure every MAC change is rolled back to its prior `NetworkAddress` (or deleted) |
+| Trace cleaner | Kefir / ROB RUN / EAC / EOS / Steam / Epic / Unity dirs, Prefetch + Recent + BAM entries matching game tokens, Diagnosis cache, EAC EOS `Attestation` key, `tracking.log`, `ipconfig /flushdns` |
+| HTML report | `enddesk_report.html` next to the exe — baseline from `hwid_backup.json` vs current scan, per-field changed/same status and spoof score |
+
+`SPOOF EVERYTHING` runs every layer above; each layer has its own checkbox (renaming PC stays opt-in).
+All new backup fields (`SQMClientMachineId`, `HwProfileGuid`, `SusClientId`, `Monitors`,
+`Volumes`) are persisted in `hwid_backup.json`; a legacy v1.1 backup is auto-extended with
+the current values for the new fields before the first v1.2 spoof, and `Restore backup`
+puts EDID bytes back, deletes `EDID_OVERRIDE` if it did not exist before, and rewrites the
+recorded volume serials.
+
 Optional: checkbox `rename PC` gives the machine a fresh `DESK-xxxx` name.
 
 ## NOT covered
 
 Firmware-burned IDs are unreachable from user mode and need a kernel driver:
-SMBIOS UUID / serials, disk serial, CPUID, GPU identifiers.
+SMBIOS UUID / serials, disk hardware serial, CPUID, GPU identifiers, GPT disk GUID,
+permanent (NDIS) MAC. The Melfuzz kernel/UEFI layers (`AsUpIO`/`RTCore64` mapper,
+`melfuzz_kernel.sys`, `spoofer.efi`/`HvDxe.efi`) are not part of this build.
 
-## Hardening (v1.1)
+## Hardening (v1.2)
 
 - **String obfuscation** — `obfstr` compile-time encryption for every mechanism string:
   registry paths, value names, WMI query, `netsh` arguments, backup JSON keys, UI strings
@@ -63,9 +85,11 @@ the backup file. Reboot after restoring.
 ## CLI modes
 
 ```
-enddesk-spoofer.exe --scan                # print current fingerprint as JSON
-enddesk-spoofer.exe --spoof [--rename]    # spoof headless
-enddesk-spoofer.exe --restore             # restore from backup
+enddesk-spoofer.exe --scan                                # print current fingerprint as JSON
+enddesk-spoofer.exe --spoof [--rename] [--no-edid] [--no-volume] [--no-regids] [--no-clean]
+enddesk-spoofer.exe --restore                             # restore from backup
+enddesk-spoofer.exe --clean                               # trace cleaner only
+enddesk-spoofer.exe --report                              # write enddesk_report.html
 ```
 
 Release builds are GUI-subsystem (`windows`), so CLI output needs a console-attached
@@ -88,7 +112,9 @@ Pushing a `v*` tag also publishes a GitHub Release with the zip attached.
 | File | Role |
 | --- | --- |
 | `src/main.rs` | entry point, UAC self-elevation, CLI modes |
-| `src/core.rs` | registry + WMI adapter enumeration, backup/spoof/restore |
+| `src/core.rs` | registry + WMI adapter enumeration, EDID, volume serial, spoof/restore |
+| `src/clean.rs` | game / anti-cheat trace cleaner |
+| `src/report.rs` | HTML before/after report exporter |
 | `src/app.rs` | egui GUI, worker thread + log channel |
 | `src/guard.rs` | release-only anti-debug / anti-tool guard |
 | `.cargo/config.toml` | `OBFSTR_SEED` (per-build string obfuscation seed) |

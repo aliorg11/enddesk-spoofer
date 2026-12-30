@@ -1,21 +1,28 @@
-// core.rs -- registry + adapter + backup/spoof/restore logic for EndDesk Spoofer.
-// Target: Windows 10/11 x64. Write operations require an elevated process.
-// Surface: adapter MAC override (NetworkAddress) + registry identifiers Windows
-// exposes. Firmware-bound IDs are out of reach in user mode (kernel driver territory).
-// All mechanism strings are compile-time obfuscated (obfstr) so the binary does not
-// carry paths, value names, WMI queries or netsh arguments in plaintext.
+// core.rs -- registry + adapter + monitor EDID + volume serial + backup/spoof/restore
+// logic for EndDesk Spoofer 1.2. Target: Windows 10/11 x64, elevated process.
+// Surface: MAC override (NetworkAddress), MachineGuid, ProductId, InstallDate,
+// RegisteredOwner/Organization, ComputerName, SQMClient MachineId, HwProfileGuid,
+// SusClientId, monitor EDID/EDID_OVERRIDE, volume serials (VolumeId64), optional
+// game trace cleanup, connectivity check with MAC rollback.
+// Firmware-bound IDs (SMBIOS, disk serial, CPUID, GPU, TPM) remain out of reach in
+// user mode (kernel driver territory) and are not touched here.
+// All mechanism strings are compile-time obfuscated (obfstr) so the binary carries
+// no plaintext paths, value names, WMI queries, netsh arguments or secret labels.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use obfstr::{obfstr, obfstring};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Value};
 use winreg::enums::*;
-use winreg::RegKey;
+use winreg::{RegKey, RegValue};
 use wmi::WMIConnection;
 
 fn cv_path() -> String {
@@ -29,6 +36,21 @@ fn net_class_path() -> String {
 }
 fn net_conn_path() -> String {
     obfstring!(r"SYSTEM\CurrentControlSet\Control\Network\{4d36e972-e325-11ce-bfc1-08002be10318}")
+}
+fn sqm_path() -> String {
+    obfstring!(r"SOFTWARE\Microsoft\SQMClient")
+}
+fn idcfg_path() -> String {
+    obfstring!(r"SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\0001")
+}
+fn wu_path() -> String {
+    obfstring!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate")
+}
+fn display_enum_path() -> String {
+    obfstring!(r"SYSTEM\CurrentControlSet\Enum\DISPLAY")
+}
+fn device_params_name() -> String {
+    obfstring!("Device Parameters")
 }
 fn backup_name() -> String {
     obfstring!("hwid_backup.json")
@@ -50,6 +72,17 @@ struct Systemtime {
 unsafe extern "system" {
     fn GetLocalTime(lp_system_time: *mut Systemtime);
     fn SetComputerNameExW(name_type: i32, lp_buffer: *const u16) -> i32;
+    fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+    fn GetVolumeInformationW(
+        lp_root_path_name: *const u16,
+        lp_volume_name_buffer: *mut u16,
+        n_volume_name_size: u32,
+        lp_volume_serial_number: *mut u32,
+        lp_maximum_component_length: *mut u32,
+        lp_file_system_flags: *mut u32,
+        lp_file_system_name_buffer: *mut u16,
+        n_file_system_name_size: u32,
+    ) -> i32;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -58,6 +91,20 @@ pub struct AdapterInfo {
     pub id: Option<String>,
     pub interface_description: String,
     pub mac_address: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MonitorInfo {
+    pub hardware_id: String,
+    pub instance_id: String,
+    pub edid: Vec<u8>,
+    pub override_edid: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VolumeInfo {
+    pub drive: String,
+    pub serial: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -70,6 +117,32 @@ pub struct Snapshot {
     pub install_date: u32,
     pub registered_owner: String,
     pub registered_organization: String,
+    pub sqm_machine_id: String,
+    pub hw_profile_guid: String,
+    pub sus_client_id: String,
+    pub monitors: Vec<MonitorInfo>,
+    pub volumes: Vec<VolumeInfo>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub rename_pc: bool,
+    pub edid: bool,
+    pub volume: bool,
+    pub registry_ids: bool,
+    pub clean: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            rename_pc: false,
+            edid: true,
+            volume: true,
+            registry_ids: true,
+            clean: true,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -163,6 +236,10 @@ fn random_guid() -> String {
     )
 }
 
+fn braced(guid: &str) -> String {
+    format!("{{{}}}", guid)
+}
+
 fn random_product_id() -> String {
     format!(
         "{:05}-{:05}-{:05}",
@@ -205,9 +282,35 @@ fn dash_or_na(s: &str) -> &str {
     }
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&pad2(*b));
+    }
+    s
+}
+
+fn hex_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len() / 2);
+    let mut i = 0;
+    while i + 1 < b.len() {
+        let hi = (b[i] as char).to_digit(16);
+        let lo = (b[i + 1] as char).to_digit(16);
+        match (hi, lo) {
+            (Some(h), Some(l)) => out.push(((h << 4) | l) as u8),
+            _ => break,
+        }
+        i += 2;
+    }
+    out
+}
+
 // ---------------------------- backup JSON (custom) ----------------------------
 // Built by hand with obfuscated key names. The on-disk shape stays compatible with
-// the legacy PowerShell backup (PascalCase keys, unknown fields ignored).
+// the legacy PowerShell backup (PascalCase keys, unknown fields ignored), while
+// v1.2 adds SQMClient/HwProfileGuid/SusClientId, monitor EDID blobs and volume
+// serials under their own obfuscated keys.
 
 pub fn snapshot_to_json(s: &Snapshot) -> Result<String, String> {
     let mut root = Map::new();
@@ -250,6 +353,50 @@ pub fn snapshot_to_json(s: &Snapshot) -> Result<String, String> {
         obfstring!("RegisteredOrganization"),
         Value::String(s.registered_organization.clone()),
     );
+    root.insert(
+        obfstring!("SQMClientMachineId"),
+        Value::String(s.sqm_machine_id.clone()),
+    );
+    root.insert(
+        obfstring!("HwProfileGuid"),
+        Value::String(s.hw_profile_guid.clone()),
+    );
+    root.insert(
+        obfstring!("SusClientId"),
+        Value::String(s.sus_client_id.clone()),
+    );
+
+    let mut monitors = Vec::with_capacity(s.monitors.len());
+    for m in &s.monitors {
+        let mut o = Map::new();
+        o.insert(
+            obfstring!("HardwareId"),
+            Value::String(m.hardware_id.clone()),
+        );
+        o.insert(
+            obfstring!("InstanceId"),
+            Value::String(m.instance_id.clone()),
+        );
+        o.insert(obfstring!("Edid"), Value::String(hex_encode(&m.edid)));
+        o.insert(
+            obfstring!("EdidOverride"),
+            match &m.override_edid {
+                Some(b) if !b.is_empty() => Value::String(hex_encode(b)),
+                _ => Value::Null,
+            },
+        );
+        monitors.push(Value::Object(o));
+    }
+    root.insert(obfstring!("Monitors"), Value::Array(monitors));
+
+    let mut volumes = Vec::with_capacity(s.volumes.len());
+    for v in &s.volumes {
+        let mut o = Map::new();
+        o.insert(obfstring!("Drive"), Value::String(v.drive.clone()));
+        o.insert(obfstring!("Serial"), Value::String(v.serial.clone()));
+        volumes.push(Value::Object(o));
+    }
+    root.insert(obfstring!("Volumes"), Value::Array(volumes));
 
     serde_json::to_string_pretty(&Value::Object(root))
         .map_err(|e| format!("serialize: {}", e))
@@ -270,7 +417,7 @@ fn value_u32(v: &Value, key: &str) -> u32 {
     }
 }
 
-fn snapshot_from_json(data: &str) -> Result<Snapshot, String> {
+pub fn snapshot_from_json(data: &str) -> Result<Snapshot, String> {
     let v: Value = serde_json::from_str(data).map_err(|e| format!("parse: {}", e))?;
     let mut s = Snapshot::default();
     s.timestamp = value_str(&v, obfstr!("Timestamp"));
@@ -280,6 +427,9 @@ fn snapshot_from_json(data: &str) -> Result<Snapshot, String> {
     s.install_date = value_u32(&v, obfstr!("InstallDate"));
     s.registered_owner = value_str(&v, obfstr!("RegisteredOwner"));
     s.registered_organization = value_str(&v, obfstr!("RegisteredOrganization"));
+    s.sqm_machine_id = value_str(&v, obfstr!("SQMClientMachineId"));
+    s.hw_profile_guid = value_str(&v, obfstr!("HwProfileGuid"));
+    s.sus_client_id = value_str(&v, obfstr!("SusClientId"));
 
     if let Some(Value::Array(rows)) = v.get(obfstr!("Adapters")) {
         for row in rows {
@@ -290,6 +440,34 @@ fn snapshot_from_json(data: &str) -> Result<Snapshot, String> {
             a.interface_description = value_str(row, obfstr!("InterfaceDescription"));
             a.mac_address = value_str(row, obfstr!("MacAddress"));
             s.adapters.push(a);
+        }
+    }
+    if let Some(Value::Array(rows)) = v.get(obfstr!("Monitors")) {
+        for row in rows {
+            let edid = hex_decode(&value_str(row, obfstr!("Edid")));
+            if edid.is_empty() {
+                continue;
+            }
+            let override_edid = match row.get(obfstr!("EdidOverride")) {
+                Some(Value::String(h)) if !h.is_empty() => Some(hex_decode(h)),
+                _ => None,
+            };
+            s.monitors.push(MonitorInfo {
+                hardware_id: value_str(row, obfstr!("HardwareId")),
+                instance_id: value_str(row, obfstr!("InstanceId")),
+                edid,
+                override_edid,
+            });
+        }
+    }
+    if let Some(Value::Array(rows)) = v.get(obfstr!("Volumes")) {
+        for row in rows {
+            let drive = value_str(row, obfstr!("Drive"));
+            let serial = value_str(row, obfstr!("Serial"));
+            if drive.is_empty() || serial.is_empty() {
+                continue;
+            }
+            s.volumes.push(VolumeInfo { drive, serial });
         }
     }
     Ok(s)
@@ -344,6 +522,36 @@ fn reg_write_u32(path: &str, name: &str, value: u32) -> Result<(), String> {
         .map_err(|e| format!("open HKLM\\{}: {}", path, e))?;
     key.set_value(name, &value)
         .map_err(|e| format!("set {}\\{}: {}", path, name, e))
+}
+
+fn reg_read_string(path: &str, name: &str) -> String {
+    hklm()
+        .open_subkey(path)
+        .ok()
+        .and_then(|k| k.get_value::<String, _>(name).ok())
+        .unwrap_or_default()
+}
+
+fn reg_write_binary(path: &str, name: &str, data: &[u8]) -> Result<(), String> {
+    let key = hklm()
+        .open_subkey_with_flags(path, KEY_SET_VALUE | KEY_QUERY_VALUE)
+        .map_err(|e| format!("open HKLM\\{}: {}", path, e))?;
+    let value = RegValue {
+        bytes: Cow::Borrowed(data),
+        vtype: RegType::REG_BINARY,
+    };
+    key.set_raw_value(name, &value)
+        .map_err(|e| format!("set {}\\{}: {}", path, name, e))
+}
+
+fn reg_read_binary(path: &str, name: &str) -> Option<Vec<u8>> {
+    let key = hklm().open_subkey(path).ok()?;
+    let value = key.get_raw_value(name).ok()?;
+    if value.bytes.is_empty() {
+        None
+    } else {
+        Some(value.bytes.to_vec())
+    }
 }
 
 // ------------------------------ adapter layer -------------------------------
@@ -420,9 +628,7 @@ fn enumerate_adapters(wmi: Option<&WMIConnection>) -> Vec<AdapterInfo> {
         if guid_val.trim().is_empty() {
             continue;
         }
-        let desc: String = sub
-            .get_value(obfstr!("DriverDesc"))
-            .unwrap_or_default();
+        let desc: String = sub.get_value(obfstr!("DriverDesc")).unwrap_or_default();
         if is_virtual_desc(&desc) {
             continue;
         }
@@ -448,12 +654,9 @@ fn enumerate_adapters(wmi: Option<&WMIConnection>) -> Vec<AdapterInfo> {
     out
 }
 
-/// Writes NetworkAddress (hex, no dashes) under the class subkey whose
-/// NetCfgInstanceId equals the adapter GUID.
-fn set_network_address(adapter_guid: &str, hex_mac: &str) -> Result<(), String> {
-    let class = hklm()
-        .open_subkey(net_class_path())
-        .map_err(|e| e.to_string())?;
+/// Locates the network class subkey whose NetCfgInstanceId equals adapter_guid.
+fn find_class_subkey(adapter_guid: &str) -> Option<String> {
+    let class = hklm().open_subkey(net_class_path()).ok()?;
     for name in class.enum_keys().filter_map(|k| k.ok()) {
         if !name.chars().all(|c| c.is_ascii_digit()) {
             continue;
@@ -461,23 +664,54 @@ fn set_network_address(adapter_guid: &str, hex_mac: &str) -> Result<(), String> 
         let Ok(sub) = class.open_subkey(&name) else {
             continue;
         };
-        let id: String = sub
-            .get_value(obfstr!("NetCfgInstanceId"))
-            .unwrap_or_default();
+        let id: String = sub.get_value(obfstr!("NetCfgInstanceId")).unwrap_or_default();
         if id.eq_ignore_ascii_case(adapter_guid) {
-            let sub = class
-                .open_subkey_with_flags(&name, KEY_SET_VALUE | KEY_QUERY_VALUE)
-                .map_err(|e| e.to_string())?;
-            sub.set_value(obfstr!("NetworkAddress"), &hex_mac.to_string())
-                .map_err(|e| e.to_string())?;
-            return Ok(());
+            return Some(name);
         }
     }
-    Err(format!(
-        "{} {}",
-        obfstring!("adapter not found in class registry:"),
-        adapter_guid
-    ))
+    None
+}
+
+fn get_network_address(adapter_guid: &str) -> Option<String> {
+    let name = find_class_subkey(adapter_guid)?;
+    let path = format!("{}\\{}", net_class_path(), name);
+    hklm()
+        .open_subkey(path)
+        .ok()
+        .and_then(|k| k.get_value::<String, _>(obfstr!("NetworkAddress")).ok())
+        .filter(|s| !s.is_empty())
+}
+
+fn delete_network_address(adapter_guid: &str) -> Result<(), String> {
+    let name = find_class_subkey(adapter_guid)
+        .ok_or_else(|| obfstring!("adapter not found in class registry"))?;
+    let path = format!("{}\\{}", net_class_path(), name);
+    let key = hklm()
+        .open_subkey_with_flags(path, KEY_SET_VALUE | KEY_QUERY_VALUE)
+        .map_err(|e| e.to_string())?;
+    match key.delete_value(obfstr!("NetworkAddress")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Writes NetworkAddress (hex, no dashes) under the class subkey whose
+/// NetCfgInstanceId equals the adapter GUID.
+fn set_network_address(adapter_guid: &str, hex_mac: &str) -> Result<(), String> {
+    let Some(name) = find_class_subkey(adapter_guid) else {
+        return Err(format!(
+            "{} {}",
+            obfstring!("adapter not found in class registry:"),
+            adapter_guid
+        ));
+    };
+    let path = format!("{}\\{}", net_class_path(), name);
+    let sub = hklm()
+        .open_subkey_with_flags(path, KEY_SET_VALUE | KEY_QUERY_VALUE)
+        .map_err(|e| e.to_string())?;
+    sub.set_value(obfstr!("NetworkAddress"), &hex_mac.to_string())
+        .map_err(|e| e.to_string())
 }
 
 fn netsh_iface(name: &str, state: &str) -> Result<(), String> {
@@ -507,21 +741,322 @@ fn netsh_iface(name: &str, state: &str) -> Result<(), String> {
 /// Returns a short status tag for the log line.
 fn restart_adapter(name: &str) -> String {
     let _ = netsh_iface(name, obfstr!("disabled"));
-    std::thread::sleep(std::time::Duration::from_millis(800));
+    std::thread::sleep(Duration::from_millis(800));
     let mut last_err = String::new();
     for _ in 0..3 {
         match netsh_iface(name, obfstr!("enabled")) {
             Ok(()) => {
-                std::thread::sleep(std::time::Duration::from_millis(600));
+                std::thread::sleep(Duration::from_millis(600));
                 return obfstring!("applied");
             }
             Err(e) => {
                 last_err = e;
-                std::thread::sleep(std::time::Duration::from_millis(700));
+                std::thread::sleep(Duration::from_millis(700));
             }
         }
     }
     format!("{}: {}", obfstring!("enable failed"), last_err)
+}
+
+fn internet_ok() -> bool {
+    let targets: [(SocketAddr, u32); 3] = [
+        (SocketAddr::from(([1, 1, 1, 1], 53)), 2500),
+        (SocketAddr::from(([8, 8, 8, 8], 53)), 2500),
+        (SocketAddr::from(([1, 1, 1, 1], 443)), 2500),
+    ];
+    for (addr, ms) in targets {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(ms as u64)).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+// ------------------------------ monitor EDID --------------------------------
+
+fn edid_header_ok(b: &[u8]) -> bool {
+    b.len() >= 128
+        && b[0] == 0x00
+        && b[1] == 0xFF
+        && b[2] == 0xFF
+        && b[3] == 0xFF
+        && b[4] == 0xFF
+        && b[5] == 0xFF
+        && b[6] == 0xFF
+        && b[7] == 0x00
+}
+
+pub fn edid_serial(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[12], b[13], b[14], b[15]])
+}
+
+/// Replaces the 32-bit serial at EDID offset 12 and recomputes the base-block
+/// checksum at offset 127 (sum of bytes 0..127 + checksum == 0 mod 256).
+fn mutate_edid(src: &[u8], serial: u32) -> Vec<u8> {
+    let mut out = src.to_vec();
+    if out.len() >= 16 {
+        out[12..16].copy_from_slice(&serial.to_le_bytes());
+    }
+    if out.len() >= 128 {
+        out[127] = 0;
+        let sum = out[..127].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        out[127] = 0u8.wrapping_sub(sum);
+    }
+    out
+}
+
+fn monitor_key_path(hw: &str, inst: &str) -> String {
+    format!(
+        "{}\\{}\\{}\\{}",
+        display_enum_path(),
+        hw,
+        inst,
+        device_params_name()
+    )
+}
+
+fn enumerate_monitors() -> Vec<MonitorInfo> {
+    let mut out = Vec::new();
+    let Ok(base) = hklm().open_subkey(display_enum_path()) else {
+        return out;
+    };
+    let mut hw_ids: Vec<String> = base.enum_keys().filter_map(|k| k.ok()).collect();
+    hw_ids.sort();
+    for hw in hw_ids {
+        let Ok(hw_key) = base.open_subkey(&hw) else {
+            continue;
+        };
+        let mut insts: Vec<String> = hw_key.enum_keys().filter_map(|k| k.ok()).collect();
+        insts.sort();
+        for inst in insts {
+            let dp_path = monitor_key_path(&hw, &inst);
+            let Some(edid) = reg_read_binary(&dp_path, obfstr!("EDID")) else {
+                continue;
+            };
+            if !edid_header_ok(&edid) {
+                continue;
+            }
+            let override_edid = reg_read_binary(&dp_path, obfstr!("EDID_OVERRIDE"));
+            out.push(MonitorInfo {
+                hardware_id: hw.clone(),
+                instance_id: inst.clone(),
+                edid,
+                override_edid,
+            });
+        }
+    }
+    out
+}
+
+fn random_edid_serial(old: u32) -> u32 {
+    loop {
+        let v: u32 = rand::random();
+        if v != 0 && v != 0xFFFF_FFFF && v != old {
+            return v;
+        }
+    }
+}
+
+fn spoof_one_monitor(m: &MonitorInfo) -> Result<(u32, u32), String> {
+    let old = edid_serial(&m.edid);
+    let new = random_edid_serial(old);
+    let new_edid = mutate_edid(&m.edid, new);
+    let new_override = match &m.override_edid {
+        Some(ov) if edid_header_ok(ov) => mutate_edid(ov, new),
+        _ => new_edid.clone(),
+    };
+    let path = monitor_key_path(&m.hardware_id, &m.instance_id);
+    reg_write_binary(&path, obfstr!("EDID"), &new_edid)?;
+    reg_write_binary(&path, obfstr!("EDID_OVERRIDE"), &new_override)?;
+    Ok((old, new))
+}
+
+fn restore_one_monitor(m: &MonitorInfo) -> Result<(), String> {
+    let path = monitor_key_path(&m.hardware_id, &m.instance_id);
+    reg_write_binary(&path, obfstr!("EDID"), &m.edid)?;
+    match &m.override_edid {
+        Some(ov) if !ov.is_empty() => reg_write_binary(&path, obfstr!("EDID_OVERRIDE"), ov)?,
+        _ => {
+            let key = hklm()
+                .open_subkey_with_flags(&path, KEY_SET_VALUE | KEY_QUERY_VALUE)
+                .map_err(|e| format!("open HKLM\\{}: {}", path, e))?;
+            match key.delete_value(obfstr!("EDID_OVERRIDE")) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------ volume serials ------------------------------
+
+fn format_serial(serial: u32) -> String {
+    format!(
+        "{:04X}-{:04X}",
+        (serial >> 16) & 0xFFFF,
+        serial & 0xFFFF
+    )
+}
+
+fn enumerate_volumes() -> Vec<VolumeInfo> {
+    let mut out = Vec::new();
+    for letter in b'C'..=b'Z' {
+        let drive = format!("{}:", letter as char);
+        let root = format!("{}:\\", letter as char);
+        let w: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            if GetDriveTypeW(w.as_ptr()) != 3 {
+                continue;
+            }
+            let mut serial: u32 = 0;
+            let mut vol_name = [0u16; 64];
+            let mut fs_name = [0u16; 64];
+            let mut max_comp: u32 = 0;
+            let mut flags: u32 = 0;
+            let ok = GetVolumeInformationW(
+                w.as_ptr(),
+                vol_name.as_mut_ptr(),
+                vol_name.len() as u32,
+                &mut serial,
+                &mut max_comp,
+                &mut flags,
+                fs_name.as_mut_ptr(),
+                fs_name.len() as u32,
+            );
+            if ok == 0 {
+                continue;
+            }
+            out.push(VolumeInfo {
+                drive,
+                serial: format_serial(serial),
+            });
+        }
+    }
+    out
+}
+
+fn random_volume_id(old: &str) -> String {
+    let old_u = u32::from_str_radix(&old.replace('-', ""), 16).unwrap_or(0);
+    loop {
+        let v: u32 = rand::random();
+        if v == 0 || v == 0xFFFF_FFFF || v == old_u {
+            continue;
+        }
+        return format_serial(v);
+    }
+}
+
+fn locate_volumeid() -> Option<PathBuf> {
+    let exe_name = obfstring!("VolumeId64.exe");
+    let tools = obfstring!("tools");
+    let dir = app_dir();
+    let mut cands = vec![
+        dir.join(&exe_name),
+        dir.join(&tools).join(&exe_name),
+    ];
+    if let Some(p1) = dir.parent() {
+        cands.push(p1.join(&exe_name));
+        cands.push(p1.join(&tools).join(&exe_name));
+        if let Some(p2) = p1.parent() {
+            cands.push(p2.join(&exe_name));
+            cands.push(p2.join(&tools).join(&exe_name));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        cands.push(cwd.join(&exe_name));
+        cands.push(cwd.join(&tools).join(&exe_name));
+    }
+    cands.into_iter().find(|p| p.is_file())
+}
+
+/// Downloads the Microsoft-signed Sysinternals VolumeId64.exe via curl/tar when
+/// it is not already beside the executable or in tools\.
+fn download_volumeid(log: &dyn Fn(String)) -> Option<PathBuf> {
+    log(obfstring!(
+        "VolumeId64.exe not found -- downloading Sysinternals VolumeId..."
+    ));
+    let tools_name = obfstring!("tools");
+    let dir = app_dir().join(&tools_name);
+    let _ = fs::create_dir_all(&dir);
+    let zip = std::env::temp_dir().join(obfstring!("VolumeId.zip"));
+    let zip_s = zip.display().to_string();
+    let url = obfstring!("https://download.sysinternals.com/files/VolumeId.zip");
+    let ok = Command::new(obfstr!("curl.exe"))
+        .args([obfstr!("-sL"), obfstr!("-o"), zip_s.as_str(), url.as_str()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        let _ = fs::remove_file(&zip);
+        log(obfstring!("VolumeId download failed (curl.exe)."));
+        return None;
+    }
+    let dir_s = dir.display().to_string();
+    let ok = Command::new(obfstr!("tar.exe"))
+        .args([
+            obfstr!("-xf"),
+            zip_s.as_str(),
+            obfstr!("-C"),
+            dir_s.as_str(),
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let _ = fs::remove_file(&zip);
+    if !ok {
+        log(obfstring!("VolumeId extract failed (tar.exe)."));
+        return None;
+    }
+    let exe_name = obfstring!("VolumeId64.exe");
+    let direct = dir.join(&exe_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                let nested = p.join(&exe_name);
+                if nested.is_file() {
+                    if fs::copy(&nested, &direct).is_ok() {
+                        return Some(direct);
+                    }
+                    return Some(nested);
+                }
+            }
+        }
+    }
+    log(obfstring!("VolumeId64.exe missing after extract."));
+    None
+}
+
+fn resolve_volumeid(log: &dyn Fn(String)) -> Option<PathBuf> {
+    match locate_volumeid() {
+        Some(p) => Some(p),
+        None => download_volumeid(log),
+    }
+}
+
+fn run_volumeid(exe: &Path, drive: &str, id: &str) -> Result<(), String> {
+    let out = Command::new(exe)
+        .args([obfstr!("-nobanner"), drive, id])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let mut msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if msg.is_empty() {
+        msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    }
+    Err(format!(
+        "{} {:?}: {}",
+        obfstring!("VolumeId64 exit"),
+        out.status.code(),
+        msg
+    ))
 }
 
 // --------------------------------- scanning ---------------------------------
@@ -542,11 +1077,14 @@ fn read_registry() -> Snapshot {
         s.machine_guid = ck.get_value(obfstr!("MachineGuid")).unwrap_or_default();
     }
     s.computer_name = std::env::var(obfstr!("COMPUTERNAME")).unwrap_or_default();
+    s.sqm_machine_id = reg_read_string(&sqm_path(), obfstr!("MachineId"));
+    s.hw_profile_guid = reg_read_string(&idcfg_path(), obfstr!("HwProfileGuid"));
+    s.sus_client_id = reg_read_string(&wu_path(), obfstr!("SusClientId"));
     s.timestamp = now_string();
     s
 }
 
-/// Full fingerprint snapshot: registry identifiers + spoofable adapters.
+/// Full fingerprint snapshot: registry identifiers + adapters + monitors + volumes.
 pub fn scan(log: &dyn Fn(String)) -> Snapshot {
     let mut snap = read_registry();
     let wmi = match WMIConnection::new() {
@@ -557,15 +1095,35 @@ pub fn scan(log: &dyn Fn(String)) -> Snapshot {
         }
     };
     snap.adapters = enumerate_adapters(wmi.as_ref());
+    snap.monitors = enumerate_monitors();
+    snap.volumes = enumerate_volumes();
     snap
+}
+
+fn fill_missing_new_fields(backup: &mut Snapshot, cur: &Snapshot) {
+    if backup.sqm_machine_id.is_empty() {
+        backup.sqm_machine_id = cur.sqm_machine_id.clone();
+    }
+    if backup.hw_profile_guid.is_empty() {
+        backup.hw_profile_guid = cur.hw_profile_guid.clone();
+    }
+    if backup.sus_client_id.is_empty() {
+        backup.sus_client_id = cur.sus_client_id.clone();
+    }
+    if backup.monitors.is_empty() {
+        backup.monitors = cur.monitors.clone();
+    }
+    if backup.volumes.is_empty() {
+        backup.volumes = cur.volumes.clone();
+    }
 }
 
 // ---------------------------------- spoof -----------------------------------
 
-pub fn spoof(log: &dyn Fn(String), rename_pc: bool) -> Result<(), String> {
+pub fn spoof(log: &dyn Fn(String), opts: &Options) -> Result<(), String> {
     let bp = app_backup_path();
-    let mut pre_scanned: Option<Snapshot> = None;
 
+    // 1. Ensure a backup exists; never overwrite an existing one.
     if !bp.exists() {
         if let Some(found) = find_existing_backup() {
             if found != bp {
@@ -586,33 +1144,57 @@ pub fn spoof(log: &dyn Fn(String), rename_pc: bool) -> Result<(), String> {
                     )),
                 }
             }
-        } else {
-            log(obfstring!("No backup found -- saving current identifiers..."));
-            let snap = scan(log);
-            let json = snapshot_to_json(&snap)?;
-            fs::write(&bp, json)
-                .map_err(|e| format!("{} {}: {}", obfstring!("write backup"), bp.display(), e))?;
-            log(format!("{} {}", obfstring!("Backup written:"), bp.display()));
-            pre_scanned = Some(snap);
         }
+    }
+
+    let cur = scan(log);
+
+    if !bp.exists() {
+        log(obfstring!(
+            "No backup found -- saving current identifiers..."
+        ));
+        let json = snapshot_to_json(&cur)?;
+        fs::write(&bp, json)
+            .map_err(|e| format!("{} {}: {}", obfstring!("write backup"), bp.display(), e))?;
+        log(format!("{} {}", obfstring!("Backup written:"), bp.display()));
     } else {
+        // Extend a legacy backup that lacks v1.2 identifier fields.
+        if let Ok(data) = fs::read_to_string(&bp) {
+            if let Ok(mut bk) = snapshot_from_json(&data) {
+                let legacy = bk.sqm_machine_id.is_empty()
+                    && bk.hw_profile_guid.is_empty()
+                    && bk.sus_client_id.is_empty()
+                    && bk.monitors.is_empty()
+                    && bk.volumes.is_empty();
+                if legacy {
+                    fill_missing_new_fields(&mut bk, &cur);
+                    if let Ok(json) = snapshot_to_json(&bk) {
+                        if fs::write(&bp, json).is_ok() {
+                            log(obfstring!(
+                                "Backup extended with v1.2 identifier fields."
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         log(format!("{} {}", obfstring!("Backup kept:"), bp.display()));
     }
 
-    let snap = pre_scanned.unwrap_or_else(|| scan(log));
-
-    // 1. MAC addresses -- every spoofable adapter.
-    if snap.adapters.is_empty() {
+    // 2. MAC layer -- every spoofable adapter, then connectivity gate with rollback.
+    if cur.adapters.is_empty() {
         log(obfstring!(
             "No spoofable network adapters found -- skipping MAC layer."
         ));
     }
-    for a in &snap.adapters {
+    let mut changed: Vec<(String, String, String, Option<String>)> = Vec::new();
+    for a in &cur.adapters {
         let Some(guid) = a.id.as_deref().filter(|g| !g.is_empty()) else {
             continue;
         };
         let new_mac = random_mac();
         let hex = new_mac.replace('-', "");
+        let prior = get_network_address(guid);
         match set_network_address(guid, &hex) {
             Ok(()) => {
                 let how = restart_adapter(&a.name);
@@ -624,6 +1206,7 @@ pub fn spoof(log: &dyn Fn(String), rename_pc: bool) -> Result<(), String> {
                     new_mac,
                     how
                 ));
+                changed.push((guid.to_string(), a.name.clone(), a.mac_address.clone(), prior));
             }
             Err(e) => log(format!(
                 "{} {:<24} {}: {}",
@@ -634,24 +1217,58 @@ pub fn spoof(log: &dyn Fn(String), rename_pc: bool) -> Result<(), String> {
             )),
         }
     }
+    if !changed.is_empty() {
+        if internet_ok() {
+            log(obfstring!("[NET_OK] Internet connectivity verified"));
+        } else {
+            log(obfstring!(
+                "[NET_WARN] Connectivity check failed -- rolling back MACs..."
+            ));
+            for (guid, name, old_mac, prior) in &changed {
+                let res = match prior {
+                    Some(orig) => set_network_address(guid, orig),
+                    None => delete_network_address(guid),
+                };
+                match res {
+                    Ok(()) => {
+                        let how = restart_adapter(name);
+                        log(format!(
+                            "[NET_ROLLBACK] {} -> {} [{}]",
+                            name, old_mac, how
+                        ));
+                    }
+                    Err(e) => log(format!("[NET_ROLLBACK] {} FAILED: {}", name, e)),
+                }
+            }
+            if internet_ok() {
+                log(obfstring!(
+                    "[NET_ROLLBACK] Original MACs restored and network recovered."
+                ));
+            } else {
+                log(obfstring!(
+                    "[NET_ROLLBACK] Original MACs restored; network still unreachable."
+                ));
+            }
+        }
+    }
 
-    // 2. MachineGuid -- fresh GUID.
+    // 3. MachineGuid -- fresh GUID.
     let new_guid = random_guid();
     reg_write_string(&crypt_path(), obfstr!("MachineGuid"), &new_guid)?;
     log(format!("{} -> {}", obfstring!("MachineGuid"), new_guid));
 
-    // 3. ProductId -- fresh numeric id in valid format.
+    // 4. ProductId -- fresh numeric id in valid format.
     let new_pid = random_product_id();
     reg_write_string(&cv_path(), obfstr!("ProductId"), &new_pid)?;
     log(format!("{} -> {}", obfstring!("ProductId"), new_pid));
 
-    // 4. InstallDate -- plausible past timestamp (Unix seconds, 1 day..~3 years ago).
+    // 5. InstallDate -- plausible past timestamp (Unix seconds, 1 day..~3 years ago).
     let back = rand::random_range(86_400u32..94_608_000u32);
     let new_install = unix_now().saturating_sub(back);
     reg_write_u32(&cv_path(), obfstr!("InstallDate"), new_install)?;
     log(format!("{} -> {}", obfstring!("InstallDate"), new_install));
 
-    // 5. RegisteredOwner / Organization -- fresh cosmetic identity.
+    // 6. RegisteredOwner / Organization -- fresh cosmetic identity.
     let owner = format!(
         "{}{}",
         obfstring!("Player"),
@@ -661,8 +1278,99 @@ pub fn spoof(log: &dyn Fn(String), rename_pc: bool) -> Result<(), String> {
     reg_write_string(&cv_path(), obfstr!("RegisteredOrganization"), &owner)?;
     log(format!("{} -> {}", obfstring!("RegisteredOwner/Org"), owner));
 
-    // 6. Optional: computer name (applies on reboot).
-    if rename_pc {
+    // 7. SQMClient MachineId / HwProfileGuid / SusClientId.
+    if opts.registry_ids {
+        let sqm_new = braced(&random_guid());
+        match reg_write_string(&sqm_path(), obfstr!("MachineId"), &sqm_new) {
+            Ok(()) => log(format!("{} -> {}", obfstring!("SQMClient"), sqm_new)),
+            Err(e) => log(format!("{} {}: {}", obfstring!("SQMClient"), obfstring!("FAILED"), e)),
+        }
+        let hw_new = braced(&random_guid());
+        match reg_write_string(&idcfg_path(), obfstr!("HwProfileGuid"), &hw_new) {
+            Ok(()) => log(format!("{} -> {}", obfstring!("HwProfileGuid"), hw_new)),
+            Err(e) => log(format!(
+                "{} {}: {}",
+                obfstring!("HwProfileGuid"),
+                obfstring!("FAILED"),
+                e
+            )),
+        }
+        let sus_new = random_guid();
+        match reg_write_string(&wu_path(), obfstr!("SusClientId"), &sus_new) {
+            Ok(()) => log(format!("{} -> {}", obfstring!("SusClientId"), sus_new)),
+            Err(e) => log(format!(
+                "{} {}: {}",
+                obfstring!("SusClientId"),
+                obfstring!("FAILED"),
+                e
+            )),
+        }
+    }
+
+    // 8. Monitor EDID / EDID_OVERRIDE serials.
+    if opts.edid {
+        if cur.monitors.is_empty() {
+            log(obfstring!("No monitors with EDID found -- skipping EDID layer."));
+        }
+        for m in &cur.monitors {
+            match spoof_one_monitor(m) {
+                Ok((old, new)) => log(format!(
+                    "{} {}\\{} {:08X} -> {:08X} {}",
+                    obfstring!("EDID"),
+                    m.hardware_id,
+                    m.instance_id,
+                    old,
+                    new,
+                    obfstring!("(applies on reboot)")
+                )),
+                Err(e) => log(format!(
+                    "{} {}\\{} {}: {}",
+                    obfstring!("EDID"),
+                    m.hardware_id,
+                    m.instance_id,
+                    obfstring!("FAILED"),
+                    e
+                )),
+            }
+        }
+    }
+
+    // 9. Volume serials (Sysinternals VolumeId64, applies after reboot).
+    if opts.volume {
+        if cur.volumes.is_empty() {
+            log(obfstring!(
+                "No fixed volumes found -- skipping volume serial layer."
+            ));
+        } else if let Some(exe) = resolve_volumeid(log) {
+            for v in &cur.volumes {
+                let new_id = random_volume_id(&v.serial);
+                match run_volumeid(&exe, &v.drive, &new_id) {
+                    Ok(()) => log(format!(
+                        "{} {} {} -> {} {}",
+                        obfstring!("Volume"),
+                        v.drive,
+                        v.serial,
+                        new_id,
+                        obfstring!("(applies on reboot)")
+                    )),
+                    Err(e) => log(format!(
+                        "{} {} {}: {}",
+                        obfstring!("Volume"),
+                        v.drive,
+                        obfstring!("FAILED"),
+                        e
+                    )),
+                }
+            }
+        } else {
+            log(obfstring!(
+                "Volume serial layer skipped -- VolumeId64.exe unavailable."
+            ));
+        }
+    }
+
+    // 10. Optional: computer name (applies on reboot).
+    if opts.rename_pc {
         let new_name = format!(
             "{}{}",
             obfstring!("DESK-"),
@@ -681,6 +1389,11 @@ pub fn spoof(log: &dyn Fn(String), rename_pc: bool) -> Result<(), String> {
                 e
             )),
         }
+    }
+
+    // 11. Game / anti-cheat trace cleanup.
+    if opts.clean {
+        crate::clean::clean_traces(log);
     }
 
     log(obfstring!(
@@ -780,6 +1493,94 @@ pub fn restore(log: &dyn Fn(String)) -> Result<(), String> {
     }
     if !bk.registered_owner.is_empty() || !bk.registered_organization.is_empty() {
         log(obfstring!("RegisteredOwner/Org restored"));
+    }
+
+    // SQMClient MachineId / HwProfileGuid / SusClientId.
+    if !bk.sqm_machine_id.is_empty() {
+        match reg_write_string(&sqm_path(), obfstr!("MachineId"), &bk.sqm_machine_id) {
+            Ok(()) => log(format!("{} -> {}", obfstring!("SQMClient"), bk.sqm_machine_id)),
+            Err(e) => log(format!("{} {}: {}", obfstring!("SQMClient"), obfstring!("FAILED"), e)),
+        }
+    }
+    if !bk.hw_profile_guid.is_empty() {
+        match reg_write_string(&idcfg_path(), obfstr!("HwProfileGuid"), &bk.hw_profile_guid) {
+            Ok(()) => log(format!(
+                "{} -> {}",
+                obfstring!("HwProfileGuid"),
+                bk.hw_profile_guid
+            )),
+            Err(e) => log(format!(
+                "{} {}: {}",
+                obfstring!("HwProfileGuid"),
+                obfstring!("FAILED"),
+                e
+            )),
+        }
+    }
+    if !bk.sus_client_id.is_empty() {
+        match reg_write_string(&wu_path(), obfstr!("SusClientId"), &bk.sus_client_id) {
+            Ok(()) => log(format!(
+                "{} -> {}",
+                obfstring!("SusClientId"),
+                bk.sus_client_id
+            )),
+            Err(e) => log(format!(
+                "{} {}: {}",
+                obfstring!("SusClientId"),
+                obfstring!("FAILED"),
+                e
+            )),
+        }
+    }
+
+    // Monitor EDID blobs.
+    for m in &bk.monitors {
+        match restore_one_monitor(m) {
+            Ok(()) => log(format!(
+                "{} {}\\{} {}",
+                obfstring!("EDID"),
+                m.hardware_id,
+                m.instance_id,
+                obfstring!("restored")
+            )),
+            Err(e) => log(format!(
+                "{} {}\\{} {}: {}",
+                obfstring!("EDID"),
+                m.hardware_id,
+                m.instance_id,
+                obfstring!("FAILED"),
+                e
+            )),
+        }
+    }
+
+    // Volume serials.
+    if !bk.volumes.is_empty() {
+        match resolve_volumeid(log) {
+            Some(exe) => {
+                for v in &bk.volumes {
+                    match run_volumeid(&exe, &v.drive, &v.serial) {
+                        Ok(()) => log(format!(
+                            "{} {} -> {} {}",
+                            obfstring!("Volume"),
+                            v.drive,
+                            v.serial,
+                            obfstring!("(applies on reboot)")
+                        )),
+                        Err(e) => log(format!(
+                            "{} {} {}: {}",
+                            obfstring!("Volume"),
+                            v.drive,
+                            obfstring!("FAILED"),
+                            e
+                        )),
+                    }
+                }
+            }
+            None => log(obfstring!(
+                "Volume serial restore skipped -- VolumeId64.exe unavailable."
+            )),
+        }
     }
 
     let current = std::env::var(obfstr!("COMPUTERNAME")).unwrap_or_default();

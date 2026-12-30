@@ -1,13 +1,16 @@
-// main.rs -- entry point for EndDesk Spoofer.
+// main.rs -- entry point for EndDesk Spoofer 1.2.
 // Windows 10/11 x64, admin required. Release builds are GUI-subsystem (no console)
 // and arm the anti-analysis guard before anything else runs.
-// CLI modes (debug builds / terminal): --scan, --spoof [--rename], --restore.
+// CLI modes (debug builds / terminal): --scan, --spoof [--rename] [--no-edid]
+// [--no-volume] [--no-regids] [--no-clean], --restore, --clean, --report.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod clean;
 mod core;
 mod guard;
+mod report;
 
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
@@ -74,13 +77,27 @@ fn run_cli(args: &[String]) {
             Err(e) => eprintln!("{}", e),
         }
     } else if has_flag(args, obfstr!("--spoof")) {
-        let rename = has_flag(args, obfstr!("--rename"));
-        if let Err(e) = core::spoof(&log, rename) {
+        let opts = core::Options {
+            rename_pc: has_flag(args, obfstr!("--rename")),
+            edid: !has_flag(args, obfstr!("--no-edid")),
+            volume: !has_flag(args, obfstr!("--no-volume")),
+            registry_ids: !has_flag(args, obfstr!("--no-regids")),
+            clean: !has_flag(args, obfstr!("--no-clean")),
+        };
+        if let Err(e) = core::spoof(&log, &opts) {
             eprintln!("ERROR: {}", e);
         }
     } else if has_flag(args, obfstr!("--restore")) {
         if let Err(e) = core::restore(&log) {
             eprintln!("ERROR: {}", e);
+        }
+    } else if has_flag(args, obfstr!("--clean")) {
+        let n = clean::clean_traces(&log);
+        println!("cleaned: {}", n);
+    } else if has_flag(args, obfstr!("--report")) {
+        match report::export_report(&log) {
+            Ok(p) => println!("report: {}", p.display()),
+            Err(e) => eprintln!("ERROR: {}", e),
         }
     }
 }
@@ -91,7 +108,11 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let is_cli = args.iter().any(|a| {
         let s = a.as_str();
-        s == obfstr!("--scan") || s == obfstr!("--spoof") || s == obfstr!("--restore")
+        s == obfstr!("--scan")
+            || s == obfstr!("--spoof")
+            || s == obfstr!("--restore")
+            || s == obfstr!("--clean")
+            || s == obfstr!("--report")
     });
     if is_cli {
         run_cli(&args);

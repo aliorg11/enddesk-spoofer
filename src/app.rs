@@ -1,7 +1,8 @@
-// app.rs -- egui GUI for EndDesk Spoofer.
-// All heavy work (WMI, registry writes, adapter restarts) runs on a worker thread
-// so the window stays responsive; the worker streams log lines back over a channel.
-// UI strings are obfuscated too so a static pass over the binary reveals no labels.
+// app.rs -- egui GUI for EndDesk Spoofer 1.2.
+// All heavy work (WMI, registry writes, adapter restarts, EDID/volume/cleaner)
+// runs on a worker thread so the window stays responsive; the worker streams log
+// lines back over a channel. UI strings are obfuscated so a static pass over the
+// binary reveals no labels.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -9,12 +10,14 @@ use std::thread;
 use eframe::egui::{self, Color32, RichText};
 use obfstr::obfstring;
 
-use crate::core::{self, Snapshot};
+use crate::core::{self, Options, Snapshot};
 
 enum Job {
     Scan,
     Spoof,
     Restore,
+    Clean,
+    Report,
 }
 
 enum Msg {
@@ -49,6 +52,10 @@ pub struct SpooferApp {
     log: Vec<String>,
     busy: bool,
     rename_pc: bool,
+    opt_edid: bool,
+    opt_volume: bool,
+    opt_regids: bool,
+    opt_clean: bool,
     rx: Option<Receiver<Msg>>,
     status: String,
     status_ok: bool,
@@ -63,6 +70,10 @@ impl SpooferApp {
             log: Vec::new(),
             busy: false,
             rename_pc: false,
+            opt_edid: true,
+            opt_volume: true,
+            opt_regids: true,
+            opt_clean: true,
             rx: None,
             status: String::new(),
             status_ok: true,
@@ -82,10 +93,18 @@ impl SpooferApp {
             Job::Scan => obfstring!("scanning..."),
             Job::Spoof => obfstring!("spoofing..."),
             Job::Restore => obfstring!("restoring..."),
+            Job::Clean => obfstring!("cleaning..."),
+            Job::Report => obfstring!("building report..."),
         };
         let (tx, rx) = mpsc::channel::<Msg>();
         self.rx = Some(rx);
-        let rename_pc = self.rename_pc;
+        let opts = Options {
+            rename_pc: self.rename_pc,
+            edid: self.opt_edid,
+            volume: self.opt_volume,
+            registry_ids: self.opt_regids,
+            clean: self.opt_clean,
+        };
 
         thread::spawn(move || {
             let emit = Emit { tx, ctx };
@@ -97,7 +116,7 @@ impl SpooferApp {
                     Ok(obfstring!("scan complete"))
                 }
                 Job::Spoof => {
-                    let r = core::spoof(&logf, rename_pc);
+                    let r = core::spoof(&logf, &opts);
                     let snap = core::scan(&logf);
                     emit.state(snap);
                     r.map(|_| obfstring!("spoof applied -- reboot now"))
@@ -108,6 +127,15 @@ impl SpooferApp {
                     emit.state(snap);
                     r.map(|_| obfstring!("restore complete -- reboot to apply"))
                 }
+                Job::Clean => {
+                    let n = crate::clean::clean_traces(&logf);
+                    let snap = core::scan(&logf);
+                    emit.state(snap);
+                    Ok(format!("{} {}", obfstring!("traces cleaned:"), n))
+                }
+                Job::Report => crate::report::export_report(&logf).map(|p| {
+                    format!("{} {}", obfstring!("report saved:"), p.display())
+                }),
             };
             match result {
                 Ok(s) => emit.done(true, s),
@@ -156,7 +184,7 @@ impl eframe::App for SpooferApp {
             ui.horizontal(|ui| {
                 ui.heading(RichText::new(obfstring!("EndDesk Spoofer")).strong());
                 ui.label(
-                    RichText::new(obfstring!("v1.1  |  hardware fingerprint spoofer")).weak(),
+                    RichText::new(obfstring!("v1.2  |  hardware fingerprint spoofer")).weak(),
                 );
             });
 
@@ -193,7 +221,7 @@ impl eframe::App for SpooferApp {
             }
 
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let can_act = self.admin && !self.busy;
                 if ui
                     .add_enabled(
@@ -219,7 +247,18 @@ impl eframe::App for SpooferApp {
                 {
                     self.start_job(ctx.clone(), Job::Restore);
                 }
-                ui.checkbox(&mut self.rename_pc, obfstring!("rename PC (DESK-xxxx)"));
+                if ui
+                    .add_enabled(can_act, egui::Button::new(obfstring!("Clean traces")))
+                    .clicked()
+                {
+                    self.start_job(ctx.clone(), Job::Clean);
+                }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new(obfstring!("Export report")))
+                    .clicked()
+                {
+                    self.start_job(ctx.clone(), Job::Report);
+                }
                 if self.busy {
                     ui.spinner();
                 }
@@ -231,6 +270,15 @@ impl eframe::App for SpooferApp {
                     };
                     ui.colored_label(color, &self.status);
                 }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.rename_pc, obfstring!("rename PC (DESK-xxxx)"));
+                ui.checkbox(&mut self.opt_edid, obfstring!("EDID"));
+                ui.checkbox(&mut self.opt_volume, obfstring!("volume serial"));
+                ui.checkbox(&mut self.opt_regids, obfstring!("SQM / HwProfile / WU IDs"));
+                ui.checkbox(&mut self.opt_clean, obfstring!("clean traces"));
             });
 
             ui.add_space(10.0);
@@ -259,6 +307,15 @@ impl eframe::App for SpooferApp {
                         ui.label(obfstring!("RegisteredOrganization"));
                         ui.monospace(&s.registered_organization);
                         ui.end_row();
+                        ui.label(obfstring!("SQMClient"));
+                        ui.monospace(&s.sqm_machine_id);
+                        ui.end_row();
+                        ui.label(obfstring!("HwProfileGuid"));
+                        ui.monospace(&s.hw_profile_guid);
+                        ui.end_row();
+                        ui.label(obfstring!("SusClientId"));
+                        ui.monospace(&s.sus_client_id);
+                        ui.end_row();
                     });
 
                 ui.add_space(10.0);
@@ -284,6 +341,49 @@ impl eframe::App for SpooferApp {
                             ui.end_row();
                         }
                     });
+
+                if !s.monitors.is_empty() {
+                    ui.add_space(10.0);
+                    ui.strong(RichText::new(obfstring!("Monitors (EDID)")));
+                    ui.add_space(2.0);
+                    egui::Grid::new("monitors_grid")
+                        .num_columns(2)
+                        .striped(true)
+                        .spacing([18.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.strong(RichText::new(obfstring!("Monitor")));
+                            ui.strong(RichText::new(obfstring!("EDID serial")));
+                            ui.end_row();
+                            for m in &s.monitors {
+                                ui.label(format!(
+                                    "{}\\{}",
+                                    m.hardware_id, m.instance_id
+                                ));
+                                ui.monospace(format!("{:08X}", core::edid_serial(&m.edid)));
+                                ui.end_row();
+                            }
+                        });
+                }
+
+                if !s.volumes.is_empty() {
+                    ui.add_space(10.0);
+                    ui.strong(RichText::new(obfstring!("Volumes")));
+                    ui.add_space(2.0);
+                    egui::Grid::new("volumes_grid")
+                        .num_columns(2)
+                        .striped(true)
+                        .spacing([18.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.strong(RichText::new(obfstring!("Drive")));
+                            ui.strong(RichText::new(obfstring!("Serial")));
+                            ui.end_row();
+                            for v in &s.volumes {
+                                ui.label(&v.drive);
+                                ui.monospace(&v.serial);
+                                ui.end_row();
+                            }
+                        });
+                }
             } else {
                 ui.weak(RichText::new(obfstring!("scanning...")));
             }
@@ -308,7 +408,7 @@ impl eframe::App for SpooferApp {
 
             ui.add_space(4.0);
             ui.weak(RichText::new(obfstring!(
-                "User-mode surface: physical adapter MACs + registry identifiers. Firmware IDs (SMBIOS UUID/serials, disk serial, CPUID, GPU) need a kernel driver and are not covered."
+                "User-mode surface: MACs, EDID, volume serials, MachineGuid/ProductId/InstallDate/Owner, SQM/HwProfile/WU IDs, ComputerName, trace cleanup. Firmware IDs (SMBIOS UUID/serials, disk serial, CPUID, GPU, TPM) need a kernel driver and are not covered."
             )));
         });
     }
